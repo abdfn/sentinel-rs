@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// 一条注册结果。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -39,6 +39,8 @@ pub struct Account {
     pub has_discount: bool,
     /// 折扣摘要（给前端直接展示）。
     pub discount_summary: String,
+    /// 结构化优惠列表（JSON 数组，控制台刷新套餐时写入：campaign / applied / discount / coupon / trial）。
+    pub discounts_json: String,
     /// 套餐信息最后刷新时间。
     pub plan_updated_at: i64,
     pub created_at: i64,
@@ -148,6 +150,7 @@ impl Store {
             ("eligible_new_user", "INTEGER NOT NULL DEFAULT 0"),
             ("has_discount", "INTEGER NOT NULL DEFAULT 0"),
             ("discount_summary", "TEXT NOT NULL DEFAULT ''"),
+            ("discounts_json", "TEXT NOT NULL DEFAULT ''"),
             ("plan_updated_at", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             self.ensure_column("accounts", name, ddl)?;
@@ -202,8 +205,9 @@ impl Store {
                 "INSERT INTO accounts
                     (email, password, access_token, totp_secret, cookies, status,
                      plan_type, plan_display, is_trial, trial_state, eligible_new_user,
-                     has_discount, discount_summary, plan_updated_at, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                     has_discount, discount_summary, discounts_json, plan_updated_at,
+                     created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                  ON CONFLICT(email) DO UPDATE SET
                     password        = excluded.password,
                     access_token    = excluded.access_token,
@@ -217,6 +221,7 @@ impl Store {
                     eligible_new_user = excluded.eligible_new_user,
                     has_discount    = excluded.has_discount,
                     discount_summary = excluded.discount_summary,
+                    discounts_json  = excluded.discounts_json,
                     plan_updated_at = excluded.plan_updated_at,
                     updated_at      = excluded.updated_at",
                 params![
@@ -233,6 +238,7 @@ impl Store {
                     account.eligible_new_user as i64,
                     account.has_discount as i64,
                     account.discount_summary,
+                    account.discounts_json,
                     account.plan_updated_at,
                     created_at,
                     updated_at,
@@ -253,7 +259,8 @@ impl Store {
             .query_row(
                 "SELECT email, password, access_token, totp_secret, cookies, status,
                         plan_type, plan_display, is_trial, trial_state, eligible_new_user,
-                        has_discount, discount_summary, plan_updated_at, created_at, updated_at
+                        has_discount, discount_summary, discounts_json, plan_updated_at,
+                        created_at, updated_at
                  FROM accounts WHERE email = ?1",
                 params![email],
                 row_to_account,
@@ -268,7 +275,8 @@ impl Store {
             .prepare(
                 "SELECT email, password, access_token, totp_secret, cookies, status,
                         plan_type, plan_display, is_trial, trial_state, eligible_new_user,
-                        has_discount, discount_summary, plan_updated_at, created_at, updated_at
+                        has_discount, discount_summary, discounts_json, plan_updated_at,
+                        created_at, updated_at
                  FROM accounts ORDER BY id DESC LIMIT ?1",
             )
             .context("准备查询语句失败")?;
@@ -393,9 +401,10 @@ fn row_to_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         eligible_new_user: row.get::<_, i64>(10)? != 0,
         has_discount: row.get::<_, i64>(11)? != 0,
         discount_summary: row.get(12)?,
-        plan_updated_at: row.get(13)?,
-        created_at: row.get(14)?,
-        updated_at: row.get(15)?,
+        discounts_json: row.get(13)?,
+        plan_updated_at: row.get(14)?,
+        created_at: row.get(15)?,
+        updated_at: row.get(16)?,
     })
 }
 

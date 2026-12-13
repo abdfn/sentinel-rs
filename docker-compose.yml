@@ -1,18 +1,16 @@
 services:
-  # 参考邮箱服务（mock，验证邮箱契约用）
-  mail:
-    image: python:3.12-slim
-    working_dir: /app
-    volumes:
-      - ./tools/mock_mail.py:/app/mock_mail.py:ro
-    command: ["python", "mock_mail.py", "--host", "0.0.0.0", "--port", "8899"]
-    ports:
-      - "8899:8899"
-
-  # 只读控制台：展示邮箱池 / 账号池 / 代理池
+  # 控制台：同时承担注册任务调度；镜像里带 sentinel-rs 二进制和 python3。
+  # 它拥有自己的 network namespace，mail / sentinel 都挂到这个命名空间，
+  # 这样邮箱 mock 的 127.0.0.1:8899 对 web 子进程和 sentinel 都是真回环。
   web:
-    image: python:3.12-slim
+    build: .
+    image: sentinel-rs:local
     working_dir: /app
+    entrypoint: ["python3"]
+    command: ["/app/app.py", "--host", "0.0.0.0", "--port", "8790"]
+    ports:
+      - "8790:8790"
+      - "8899:8899"
     volumes:
       - ./web:/app:ro
       - ./data:/data
@@ -22,19 +20,28 @@ services:
       SENTINEL_DB_PATH: /data/sentinel-rs.db
       MAIL_FILE: /config/mail.txt
       PROXY_FILE: /config/proxy.txt
-    command: ["python", "app.py", "--host", "0.0.0.0", "--port", "8790"]
-    ports:
-      - "8790:8790"
+      SENTINEL_BIN: /usr/local/bin/sentinel-rs
+      SENTINEL_WORKDIR: /app
 
-  # 主程序
+  # 参考邮箱服务（mock，验证邮箱契约用）
+  mail:
+    image: python:3.12-slim
+    network_mode: "service:web"
+    depends_on:
+      - web
+    working_dir: /app
+    volumes:
+      - ./tools/mock_mail.py:/app/mock_mail.py:ro
+    command: ["python", "mock_mail.py", "--host", "0.0.0.0", "--port", "8899"]
+
+  # 主程序；默认只跑离线 dry-run，真实注册请用网页或显式改 command/env。
   sentinel:
     build: .
     image: sentinel-rs:local
+    network_mode: "service:web"
     depends_on:
+      - web
       - mail
-    # 与 mail 共享网络命名空间：邮箱 API 走 127.0.0.1 就是真回环，
-    # 满足 REG_MAIL_ALLOW_INSECURE=1 的"只放行回环"校验
-    network_mode: "service:mail"
     environment:
       SENTINEL_DB_PATH: /data/sentinel-rs.db
       SENTINEL_LOG: ${SENTINEL_LOG:-info}

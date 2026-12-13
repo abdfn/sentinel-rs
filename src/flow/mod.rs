@@ -49,6 +49,8 @@ use crate::fingerprint;
 pub const ENV_PREFIX: &str = "SENTINEL_";
 
 /// 内置 UA：只在**显式覆盖指纹**（未启用随机指纹）时使用。
+///
+/// 版本与 [`fingerprint::BROWSER_VERSIONS`] 里的 145 档一致（保持线上跑通的组合，不往上顶）。
 pub const DEFAULT_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) \
      Chrome/145.0.0.0 Safari/537.36";
@@ -870,6 +872,7 @@ async fn live_register(
         eligible_new_user: base.eligible_new_user,
         has_discount: base.has_discount,
         discount_summary: base.discount_summary,
+        discounts_json: base.discounts_json,
         plan_updated_at: base.plan_updated_at,
         created_at: base.created_at,
         updated_at: store::now_ts(),
@@ -1538,6 +1541,416 @@ pub async fn enable_2fa(
     }
 
     Ok(outcomes)
+}
+
+/// 未完成账号的修复结果。
+#[derive(Debug, Clone)]
+pub struct RepairOutcome {
+    pub email: String,
+    pub status: String,
+    pub secret: Option<String>,
+}
+
+/// 从未完成账号继续：先尝试密码 relogin；pending_otp 再走一次 OTP 续跑。
+///
+/// 这条链路只用于库内 `pending_otp` / `registered_no_token` 的补账，
+/// 正常注册仍然走 [`live_register`]。
+pub async fn repair_incomplete_account(cfg: &RegisterConfig, email: &str) -> Result<RepairOutcome> {
+    let db = store::Store::open(&cfg.db_path)?;
+    db.init()?;
+    let account = db
+        .get_account(email)?
+        .with_context(|| format!("库里没有账号: {email}"))?;
+    if account.password.trim().is_empty() {
+        bail!("账号没有密码，无法 relogin: {email}");
+    }
+    if account.status == "registered" && !account.totp_secret.trim().is_empty() {
+        return Ok(RepairOutcome {
+            email: account.email,
+            status: "跳过：已注册且已有 TOTP".to_string(),
+            secret: Some(account.totp_secret),
+        });
+    }
+
+    let mailbox = cfg
+        .mail_entries
+        .iter()
+        .find(|item| item.email.eq_ignore_ascii_case(email));
+    let proxy = cfg.proxy_for(0);
+    let http = http::Client::build_with_emulation(
+        &cfg.user_agent,
+        proxy.as_deref(),
+        http::RetryPolicy::default(),
+        cfg.emulation_profile(),
+    )?;
+    let source = sentinel::live_source(
+        &cfg.user_agent,
+        &cfg.accept_language,
+        proxy.as_deref(),
+        cfg.fingerprint.as_ref(),
+    )
+    .context("初始化 sentinel token 源失败")?;
+    let device_id = account
+        .cookies
+        .as_str()
+        .split(';')
+        .filter_map(|part| part.trim().split_once('='))
+        .find(|(name, _)| name.trim() == "oai-did")
+        .map(|(_, value)| value.trim().to_string())
+        .unwrap_or_default();
+
+    let handoff = if account.status == "pending_otp" {
+        let mailbox = mailbox.with_context(|| {
+            format!("没有找到 {email} 的取码地址（需要 REG_MAIL_ENTRY_FILE）")
+        })?;
+        let mut cookie_handoff = None;
+        if !account.cookies.trim().is_empty() {
+            let cookie_http = http::Client::build_with_emulation(
+                &cfg.user_agent,
+                proxy.as_deref(),
+                http::RetryPolicy::default(),
+                cfg.emulation_profile(),
+            )?;
+            cookie_http.seed_cookie_header(&account.cookies);
+            let cookie_did = current_device_id(&cookie_http);
+            info!("[repair] 先用落库 cookie 续跑 pending_otp（did={cookie_did}）");
+            match resume_pending_with_cookies(
+                cfg,
+                &source,
+                &cookie_http,
+                &account.email,
+                &mailbox.code_url,
+                &cookie_did,
+            )
+            .await
+            {
+                Ok(handoff) if handoff.has_access_token() => cookie_handoff = Some(handoff),
+                Ok(handoff) => warn!(
+                    "[repair] cookie 续跑没有 token（continue_url={}）",
+                    handoff.continue_url
+                ),
+                Err(err) => warn!("[repair] cookie 续跑失败: {err:#}"),
+            }
+        }
+        if let Some(handoff) = cookie_handoff {
+            handoff
+        } else {
+            resume_pending_otp(
+                cfg,
+                &source,
+                &http,
+                &account.email,
+                account.password.trim(),
+                Some(&mailbox.code_url),
+            )
+            .await?
+        }
+    } else {
+        match relogin(cfg, &source, &http, &account.email, account.password.trim()).await {
+            Ok(handoff) if handoff.has_access_token() => handoff,
+            Ok(handoff) if is_create_page(&handoff.continue_url) => {
+                info!(
+                    "[repair] relogin 落到创建账号页（{}），继续 create_account",
+                    handoff.continue_url
+                );
+                finish_create_account(cfg, &source, &http, &current_device_id(&http)).await?
+            }
+            Ok(handoff) => {
+                if let Some(mailbox) = mailbox {
+                    info!("[repair] relogin 没拿到 token，尝试 OTP 续跑");
+                    resume_pending_otp(
+                        cfg,
+                        &source,
+                        &http,
+                        &account.email,
+                        account.password.trim(),
+                        Some(&mailbox.code_url),
+                    )
+                    .await?
+                } else {
+                    handoff
+                }
+            }
+            Err(err) => {
+                if let Some(mailbox) = mailbox {
+                    info!("[repair] relogin 失败（{err:#}），尝试 OTP 续跑");
+                    resume_pending_otp(
+                        cfg,
+                        &source,
+                        &http,
+                        &account.email,
+                        account.password.trim(),
+                        Some(&mailbox.code_url),
+                    )
+                    .await?
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    };
+
+    if handoff.access_token.trim().is_empty() {
+        bail!(
+            "修复后没有 access_token（continue_url={}）: {}",
+            handoff.continue_url,
+            account.email
+        );
+    }
+
+    // OAuth 已经拿到 token，先落库；后面 2FA 网络失败也不能把已完成的注册丢掉。
+    let cookies = merge_cookie_headers(&[
+        http.cookie_header_for(auth::AUTH_BASE),
+        http.cookie_header_for(auth::CHATGPT_BASE),
+    ]);
+    let mut updated = account.clone();
+    updated.access_token = handoff.access_token.clone();
+    if !cookies.is_empty() {
+        updated.cookies = cookies;
+    }
+    updated.status = "registered".to_string();
+    updated.updated_at = store::now_ts();
+    db.save_account(&updated)?;
+
+    let builder = cfg.auth_builder(&device_id);
+    let secret = match try_enroll(&http, &builder, &handoff.access_token).await? {
+        MfaAttempt::Enrolled(secret) => secret,
+        MfaAttempt::Reauth => {
+            info!("[repair] 2FA enroll 要求最近认证，重新密码登录");
+            let refreshed = relogin(
+                cfg,
+                &source,
+                &http,
+                &account.email,
+                account.password.trim(),
+            )
+            .await?;
+            if refreshed.access_token.trim().is_empty() {
+                bail!("2FA 重认证后没有 access_token: {}", account.email);
+            }
+            updated.access_token = refreshed.access_token.clone();
+            updated.updated_at = store::now_ts();
+            db.save_account(&updated)?;
+            match try_enroll(&http, &builder, &refreshed.access_token).await? {
+                MfaAttempt::Enrolled(secret) => secret,
+                MfaAttempt::Reauth => bail!("2FA 重认证后仍要求 recent_auth: {}", account.email),
+                MfaAttempt::Failed(message) => bail!("2FA enroll 失败: {message}"),
+            }
+        }
+        MfaAttempt::Failed(message) => bail!("2FA enroll 失败: {message}"),
+    };
+    if secret.trim().is_empty() {
+        bail!("2FA enroll 返回空 secret: {}", account.email);
+    }
+
+    updated.totp_secret = secret.clone();
+    updated.updated_at = store::now_ts();
+    db.save_account(&updated)?;
+
+    Ok(RepairOutcome {
+        email: updated.email,
+        status: "已补绑 TOTP".to_string(),
+        secret: Some(secret),
+    })
+}
+
+/// 用落库 cookie 直接续跑 pending_otp 的 OTP，不再重新 signin。
+async fn resume_pending_with_cookies(
+    cfg: &RegisterConfig,
+    sentinel: &dyn SentinelTokenSource,
+    http: &http::Client,
+    email: &str,
+    code_url: &str,
+    device_id: &str,
+) -> Result<auth::OAuthHandoff> {
+    let builder = cfg.auth_builder(device_id);
+    let st = sentinel.token(sentinel::FLOW_EMAIL_OTP, device_id)?;
+    let mut resp = http.execute(&builder.send_otp(&st)).await?;
+    if !resp.is_success() {
+        warn!("[repair] cookie send_otp HTTP {}，尝试 resend_otp", resp.status);
+        let st = sentinel.token(sentinel::FLOW_EMAIL_OTP, device_id)?;
+        resp = http.execute(&builder.resend_otp(&st)).await?;
+    }
+    if !resp.is_success() {
+        bail!(
+            "cookie 发送 OTP 失败: HTTP {} {}",
+            resp.status,
+            http::body_string(&resp).chars().take(300).collect::<String>()
+        );
+    }
+    info!("[repair] cookie OTP 已发送: {email}");
+    let code = email::poll_otp(
+        http,
+        code_url,
+        cfg.otp_max_wait_secs,
+        cfg.otp_poll_interval_secs,
+    )
+    .await
+    .context("等待邮箱验证码失败")?;
+    let st = sentinel.token(sentinel::FLOW_EMAIL_OTP_VALIDATE, device_id)?;
+    let resp = http.execute(&builder.verify_otp(&code, &st)).await?;
+    if !resp.is_success() {
+        bail!(
+            "cookie email-otp/validate 失败: HTTP {} {}",
+            resp.status,
+            http::body_string(&resp).chars().take(300).collect::<String>()
+        );
+    }
+    info!("[repair] cookie OTP 验证成功: {email}");
+    let st = sentinel.token(sentinel::FLOW_CREATE_ACCOUNT, device_id)?;
+    let resp = http.execute(&builder.create_account(&st)).await?;
+    let body = http::body_string(&resp);
+    if !resp.is_success() {
+        // 有些 pending 账号服务端已经过了 create_account；用现有会话直接收尾。
+        let handoff = complete_oauth(http, &builder, "").await;
+        if handoff.has_access_token() {
+            return Ok(handoff);
+        }
+        bail!(
+            "cookie create_account 失败: HTTP {} {}",
+            resp.status,
+            body.chars().take(300).collect::<String>()
+        );
+    }
+    let created = auth::parse_create_account(&body)?;
+    Ok(complete_oauth(http, &builder, &created.continue_url).await)
+}
+
+/// 从 pending_otp 继续：密码登录 → OTP → create_account → OAuth handoff。
+async fn resume_pending_otp(
+    cfg: &RegisterConfig,
+    sentinel: &dyn SentinelTokenSource,
+    http: &http::Client,
+    email: &str,
+    password: &str,
+    code_url: Option<&str>,
+) -> Result<auth::OAuthHandoff> {
+    let probe = cfg.auth_builder("");
+    let warm = authorize::warmup(http, &probe).await?;
+    let builder = cfg.auth_builder(&warm.device_id);
+    let auth_url = authorize::fetch_authorize_url(
+        http,
+        &builder,
+        email,
+        &warm.csrf_token,
+        &warm.device_id,
+    )
+    .await?;
+    let init = authorize::auth_oauth_init(http, &builder, &auth_url, &warm.device_id).await?;
+    info!("[repair] authorize 落地: {}", init.landing_url);
+
+    if let Err(err) = http.execute(&builder.login_password_page()).await {
+        warn!("[repair] 打开密码页失败（继续尝试 password/verify）: {err:#}");
+    }
+    let st = sentinel.token(sentinel::FLOW_AUTHORIZE_CONTINUE, &warm.device_id)?;
+    let resp = http
+        .execute(&builder.login_password_verify(password, &st))
+        .await?;
+    let body = http::body_string(&resp);
+    if !resp.is_success() {
+        if resp.status == 400 && body.contains("invalid_auth_step") {
+            info!("[repair] password/verify 不接受当前步骤，改走 OTP-first");
+        } else {
+            bail!(
+                "password/verify 失败: HTTP {} {}",
+                resp.status,
+                body.chars().take(300).collect::<String>()
+            );
+        }
+    } else {
+        let continue_url = continue_url_from_json(&body);
+        debug!("[repair] password/verify continue_url={continue_url}");
+        if is_create_page(&continue_url) {
+            info!(
+                "[repair] password/verify 落到创建账号页（{continue_url}），跳过 OTP"
+            );
+            return finish_create_account(cfg, sentinel, http, &warm.device_id).await;
+        }
+    }
+
+    // pending 账号还停在 email-otp_send 页；先发码。
+    let code_url = code_url.context("没有取码地址，且登录页不是创建账号页")?;
+    builder.new_document_navigation();
+    let st = sentinel.token(sentinel::FLOW_EMAIL_OTP, &warm.device_id)?;
+    let mut resp = http.execute(&builder.send_otp(&st)).await?;
+    if !resp.is_success() {
+        // 已有账号的登录页用 resend；两条路径都是同一个邮箱验证码。
+        warn!("[repair] send_otp HTTP {}，尝试 resend_otp", resp.status);
+        let st = sentinel.token(sentinel::FLOW_EMAIL_OTP, &warm.device_id)?;
+        resp = http.execute(&builder.resend_otp(&st)).await?;
+    }
+    if !resp.is_success() {
+        let status = resp.status;
+        let body = http::body_string(&resp).chars().take(600).collect::<String>();
+        if status == 409 || status == 400 {
+            info!(
+                "[repair] OTP 发送被拒（HTTP {status}），当前流程可能已进入创建账号页，尝试 create_account"
+            );
+            return finish_create_account(cfg, sentinel, http, &warm.device_id).await;
+        }
+        bail!("发送 OTP 失败: HTTP {status} {body}");
+    }
+    info!("[repair] OTP 已发送");
+
+    let code = email::poll_otp(
+        http,
+        code_url,
+        cfg.otp_max_wait_secs,
+        cfg.otp_poll_interval_secs,
+    )
+    .await
+    .context("等待邮箱验证码失败")?;
+    info!("[repair] 已取得邮箱验证码");
+
+    let st = sentinel.token(sentinel::FLOW_EMAIL_OTP_VALIDATE, &warm.device_id)?;
+    let resp = http.execute(&builder.verify_otp(&code, &st)).await?;
+    if !resp.is_success() {
+        bail!(
+            "email-otp/validate 失败: HTTP {} {}",
+            resp.status,
+            http::body_string(&resp).chars().take(600).collect::<String>()
+        );
+    }
+    info!("[repair] OTP 验证成功");
+
+    finish_create_account(cfg, sentinel, http, &warm.device_id).await
+}
+
+/// 当前会话已经落在 about-you/create-account 页时，直接创建账号并收尾 OAuth。
+async fn finish_create_account(
+    cfg: &RegisterConfig,
+    sentinel: &dyn SentinelTokenSource,
+    http: &http::Client,
+    device_id: &str,
+) -> Result<auth::OAuthHandoff> {
+    let builder = cfg.auth_builder(device_id);
+    let st = sentinel.token(sentinel::FLOW_CREATE_ACCOUNT, device_id)?;
+    let resp = http.execute(&builder.create_account(&st)).await?;
+    let create_body = http::body_string(&resp);
+    if !resp.is_success() {
+        bail!(
+            "create_account 失败: HTTP {} {}",
+            resp.status,
+            create_body.chars().take(600).collect::<String>()
+        );
+    }
+    let created = auth::parse_create_account(&create_body)?;
+    info!(
+        "[repair] create_account ok（continue_url={}）",
+        if created.continue_url.is_empty() { "空" } else { "有" }
+    );
+    Ok(complete_oauth(http, &builder, &created.continue_url).await)
+}
+
+fn is_create_page(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("/about-you") || lower.contains("/create-account")
+}
+
+fn current_device_id(http: &http::Client) -> String {
+    auth::cookie_value(&http.cookie_header_for(auth::AUTH_BASE), "oai-did")
+        .or_else(|| auth::cookie_value(&http.cookie_header_for(auth::CHATGPT_BASE), "oai-did"))
+        .unwrap_or_default()
 }
 
 /// 构造 dry-run 的**完整**计划（含 sentinel 本地步骤，纯函数，不发请求）。

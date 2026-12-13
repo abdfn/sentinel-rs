@@ -11,7 +11,7 @@
 
 use super::http::{RequestSpec, DEFAULT_TIMEOUT_SECS};
 use super::SentinelToken;
-use crate::fingerprint::DeviceFingerprint;
+use crate::fingerprint::{sec_ch_ua_for_major, DeviceFingerprint};
 use anyhow::{bail, Context, Result};
 use rand::Rng;
 use serde::Deserialize;
@@ -88,7 +88,10 @@ pub const HDR_DEVICE_ID: &str = "oai-device-id";
 
 /// Chrome 的低熵 client hints（对齐 Python `_format_brand_list(full=False)`）。
 ///
-/// 真机抓包：`"Chromium";v="145", "Not?A_Brand";v="24", "Google Chrome";v="145"`。
+/// 品牌串一律查 [`crate::fingerprint::KNOWN_SEC_CH_UA`]，不在这里手拼：
+/// 真机 GREASE 段（品牌名 + 版本 + 顺序）每隔几个大版本就变，手写必然对不上
+/// （历史上写过 `"Chromium";v="145", "Not?A_Brand";v="24", "Google Chrome";v="145"`，
+/// 而 145 真机实际是 `"Not:A-Brand";v="99", "Google Chrome";v="145", "Chromium";v="145"`）。
 /// 只有 Chromium 家族才发这三个头；Safari / Firefox 一个都不发（Python 侧
 /// `if fp.get("sec_ch_ua")` 守卫）。UA 与 platform 头必须同族，否则比不发更假。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +106,8 @@ impl ClientHints {
     ///
     /// 非 Chromium 家族 / 非 Windows 或 macOS 返回 `None`。平台必须从 UA 里认出来：
     /// 早期实现只认 `Windows NT`，macOS 的 Chrome UA 会一个 CH 头都不发——比发错更假。
+    /// 大版本不在 [`crate::fingerprint::KNOWN_SEC_CH_UA`] 里时也返回 `None`
+    /// （不知道那个版本的 GREASE 形态，就不发，别拿别的版本硬套）。
     pub fn from_user_agent(user_agent: &str) -> Option<Self> {
         if !user_agent.contains("Chrome/") || user_agent.contains("Firefox/") {
             return None;
@@ -124,10 +129,7 @@ impl ClientHints {
             return None;
         }
         Some(Self {
-            sec_ch_ua: format!(
-                "\"Chromium\";v=\"{major}\", \"Not?A_Brand\";v=\"24\", \
-                 \"Google Chrome\";v=\"{major}\""
-            ),
+            sec_ch_ua: sec_ch_ua_for_major(&major)?.to_string(),
             sec_ch_ua_mobile: "?0".to_string(),
             sec_ch_ua_platform: platform.to_string(),
         })

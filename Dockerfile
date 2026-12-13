@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # sentinel-rs 容器化构建
 #   wreq/btls 依赖 BoringSSL 现场编译：cmake+ninja+clang/libclang(bindgen)+perl+go
 #   Go 工具链直接从本地已有的 golang:1.27.3-bookworm 镜像里抽，不走 apt(golang-go 1.19 太老)
@@ -8,7 +7,8 @@ FROM golang:1.27.3-bookworm AS gobin
 # ── 构建阶段 ────────────────────────────────────────────────────────────
 FROM rust:1-bookworm AS builder
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get -o Acquire::Retries=10 -o Acquire::http::Timeout=120 update \
+    && apt-get -o Acquire::Retries=10 -o Acquire::http::Timeout=120 install -y --no-install-recommends \
         cmake ninja-build clang libclang-dev perl pkg-config \
     && rm -rf /var/lib/apt/lists/*
 

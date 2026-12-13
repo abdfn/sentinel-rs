@@ -20,10 +20,12 @@ rand = "0.8"
 # ── 注册流程骨架（src/flow/**）──────────────────────────────────────────
 # 传输层：wreq（BoringSSL / btls）—— 真 Chrome TLS(JA3/JA4) + HTTP/2 指纹。
 # 版本必须钉死：wreq 6.0.0-rc 编译报 TcpConnector 缺失，wreq-util 3.0.0-rc 会拉
-# wreq 6，两者都不能用。0.16.1 + wreq-util 0.2.0 是已验证可编译可跑的组合。
+# wreq 6，两者都不能用。0.16.5 + wreq-util 0.2.1 是当前稳定线的最新组合
+# （wreq 0.16.5 仍依赖 btls 0.5.6，BoringSSL 不用重编；wreq-util 0.2.1 修了
+# zstd / zstd-safe 的安全公告，API 与 0.2.0 一致）。
 # 构建必须走仓库根的 build.ps1（BoringSSL 需要 MSVC + nasm + perl + libclang）。
-wreq = { version = "=0.16.1", features = ["cookies", "gzip", "brotli", "deflate", "socks"] }
-wreq-util = "=0.2.0"
+wreq = { version = "=0.16.5", features = ["cookies", "gzip", "brotli", "deflate", "socks"] }
+wreq-util = "=0.2.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 uuid = { version = "1", features = ["v4"] }
 hmac = "0.12"

@@ -57,12 +57,13 @@ OpenAI 注册链路中 **Sentinel token** 的 Rust 重实现，加上一套可�
 .\target\release\sentinel-rs.exe register -n 1
 ```
 
-依赖版本是钉死的：`wreq = "=0.16.1"` + `wreq-util = "=0.2.0"`（`wreq` 6.x / `wreq-util` 3.x 的组合目前编不过）。
+依赖版本是钉死的：`wreq = "=0.16.5"` + `wreq-util = "=0.2.1"`（`wreq` 6.x / `wreq-util` 3.x 的组合目前编不过；
+0.2.1 相对 0.2.0 修了 zstd 的安全公告，API 不变）。
 默认 TLS emulation 是 `wreq_util::Emulation::Chrome149`，可用 `TURB_WREQ_EMULATION` 覆盖
-（`Chrome149` / `Chrome146` / `Firefox148` …，大小写与 `_`/`-` 不敏感）：
+（`Chrome149` / `Chrome148` / `Firefox148` …，大小写与 `_`/`-` 不敏感）：
 
 ```powershell
-$env:TURB_WREQ_EMULATION = "Chrome146"
+$env:TURB_WREQ_EMULATION = "Chrome148"
 .\target\release\sentinel-rs.exe register --preflight --proxy socks5h://127.0.0.1:1080
 ```
 
@@ -95,7 +96,9 @@ $env:TURB_WREQ_EMULATION = "Chrome146"
 
 ### 代理
 
-`--proxy` 或 `SENTINEL_PROXY`；支持 `socks5h://host:port`、`http://user:pass@host:port`。
+`--proxy` 或 `SENTINEL_PROXY`；支持 `socks5h://host:port`、`http://user:pass@host:port`，
+也接受代理池导出格式 `host:port:user:pass`（按 **SOCKS5** 解析，与池子同语义）。
+裸 `host:port` 仍按 HTTP 解释（本地 Clash / tinyproxy 的老用法不受影响）。
 需要**真浏览器级 TLS 指纹**，所以不要指望直连能稳定过 Cloudflare。
 
 ### 一次性看链路（不消耗邮箱）
@@ -125,7 +128,7 @@ TLS/HTTP2 emulation 三处永远一致：
 
 | 维度 | 规则 |
 | --- | --- |
-| 浏览器版本 | 只从 `145.0.0.0` / `146.0.0.0` / `149.0.0.0` 里选，且 `emulation` 必须是同档位（`Chrome145/146/149`）；UA 与 `sec-ch-ua` 的版本号必须一致 |
+| 浏览器版本 | 只从 `145.0.0.0` / `146.0.0.0` / `149.0.0.0` 里选，且 `emulation` 必须是同档位（`Chrome145/146/149`）；UA 与 `sec-ch-ua` 的版本号必须一致。**这三档是线上跑通的组合，不要往上顶**（上游 `wreq-util` 最高也只出到 `v149` 档；真机 HAR 已是 `Chrome/158`，等上游补档再说） |
 | 平台 | 二选一：Windows（`Windows NT 10.0; Win64; x64` / `"Windows"` / `Win32`）或 macOS（`Macintosh; Intel Mac OS X 10_15_7` / `"macOS"` / `MacIntel`） |
 | 时区 ↔ 语言 | 只从同一行区域画像里取，绝不交叉组合（`Asia/Tokyo→ja-JP`、`Asia/Shanghai→zh-CN`、`America/New_York→en-US`、`Europe/London→en-GB`、`Europe/Berlin→de-DE`、`Asia/Singapore→en-SG`、`Australia/Sydney→en-AU` …） |
 | 屏幕 / dpr | 平台各自的常见组合（`1366x768` … `3840x2160`），`screen_height >= 700`，dpr ∈ {1.0, 1.25, 1.5, 2.0} 且与屏幕匹配 |
@@ -134,6 +137,15 @@ TLS/HTTP2 emulation 三处永远一致：
 
 `accept-language` 由主语言派生：`ja-JP` → `ja-JP,ja;q=0.9,en;q=0.8`，英语系则是
 `en-US,en;q=0.9`。
+
+`sec-ch-ua` 不是手拼的：每个大版本的真机品牌串在 `src/fingerprint.rs::KNOWN_SEC_CH_UA` 里
+（GREASE 段每隔几个大版本就换一次品牌名/版本/顺序，手写必错）。表里的值有两个来源——
+`145/146/149` 逐字抄自 `wreq-util` 对应档位的 profile 字面量，`158` 抄自真机 HAR。
+从浏览器 HAR 重新抽一遍口径：
+
+```powershell
+python tools/har_fingerprint.py C:\path\to\chatgpt.com.har   # 打印 UA / sec-ch-ua / 版本头
+```
 
 ### 三个环境变量
 
@@ -160,33 +172,132 @@ $env:SENTINEL_FP_COUNTRY="JP"; .\target\release\sentinel-rs.exe register -n 1
 
 ## 控制台
 
-一个零依赖的本地看板，展示**邮箱池 / 账号池 / 代理池**，并支持代理池配置与套餐刷新：
+一个零依赖的本地看板，包含账号池、邮箱池、代理池和注册页：
 
 ```powershell
 # 先把示例文件复制成自己的（mail.txt / proxy.txt 已被 .gitignore 忽略，不会进仓库）
 copy mail.example.txt  mail.txt
 copy proxy.example.txt proxy.txt
 
-docker compose up -d web
+# 首次/代码更新后需要 --build；web 镜像内已经带 sentinel-rs 二进制
+# 同时启动本地 mock 邮箱（mail）和默认 dry-run 的 sentinel 服务
+docker compose up -d --build
 # 打开 http://127.0.0.1:8790
 
-# 或者直接用本机 Python
+# 或者直接用本机 Python（需要先构建 target/release/sentinel-rs）
 python web/app.py --port 8790
 ```
 
-- 数据来源：`data/sentinel-rs.db`（账号 + 代理池）、`mail.txt`（邮箱池）、`proxy.txt`（代理池种子）；
-  可用 `SENTINEL_DB_PATH` / `MAIL_FILE` / `PROXY_FILE` 覆盖路径；
-- 前端只拿到脱敏后的 token / TOTP / 代理账号，明文不出后端；
-- **账号池**显示套餐（`plan_type` / `plan_display_name`）和**真优惠**标记：
-  只有 `entitlement.discount` / `applied_discounts` / `eligible_promo_campaigns` /
-  `promo_data` / `entitlement.trial` 任一非空才显示「有优惠」（悬停看明细），否则显示「无」；
-  另保留 `is_trial` 显示「试用中」。支持单号或一键刷新；
-- 套餐刷新**走代理池**（按账号序号取启用中的代理，失败顺延下一条，最多 3 条），
-  代理池为空时直接报错、**不回落到直连**；单次约 6 KB（gzip），10 个号约 60 KB；
-- **代理池**在页面上增删/启停，落 SQLite `proxy_pool` 表；注册时如果没显式配
-  `SENTINEL_PROXY_POOL(_FILE)`，CLI 会**自动读取表里启用的代理**，按顺序分配给每个号；
+- **账号池页顶部**展示三个统计：账号数量、试用数量、失效数量；
+- **注册页**支持直接提交 `email----code_url` 邮箱条目和数量/并发/2FA/
+  取码超时/指纹区域/seed/log 等参数；代理自动使用代理池页面已启用的代理。
+  默认 dry-run，选择 live 并二次确认后才真实建号；提交后后台调用
+  `sentinel-rs register`，页面实时显示任务状态和日志；
+- **账号池**显示套餐（`plan_type` / `plan_display_name`）和**优惠**：`eligible_promo_campaigns`
+  （外层 key 是计划名 `plus` / `go`，真正的活动 id 在 `value.id`，折扣和时长在
+  `value.metadata.discount.percentage` / `metadata.duration`）、`applied_discounts`、
+  `discount`、`promo_data`、`trial` 统一归一成结构化列表，落 `accounts.discounts_json`，
+  页面直接渲染成标签：`plus-1-month-50-pct-off` → `Plus 1个月 -50%`，
+  `plus-1-month-free` / 100% 折扣 → `Plus 1个月 免费`，1 / 2 / 3 个月并列成多个 chip，
+  -50% 及以上的标黄；悬停看接口原文 title、活动 id 和资格到期时间，标签按
+  「折扣力度 → 时长」排。免费试用单独一个蓝色 chip；
+  顶部「有优惠」卡片点一下只筛出带真折扣的号（不含免费试用）；
+  另保留 `is_trial` 显示「试用中」。支持单号或一键刷新，刷新提示里会带出优惠标签；
+  控制台可把账号标记为失效或恢复，标记只写 `accounts.disabled`，不删除账号；
+- **套餐刷新走代理池**（按账号序号取启用中的代理，死代理顺延下一条，最多 2 条；
+  401/403/404 是 token 问题，不换代理重试），代理池为空时直接报错、**不回落到直连**；
+  单号刷新从池里随机起步、最多试 5 条，但整次调用有 40s 服务端预算（前端等 60s），
+  预算用完直接返回 504，不会出现「浏览器先断、服务端还在跑」；单次真实开销约 13 KB
+  （见下「流量开销」）；
+- **刷新失败的响应**：单号接口直接回非 2xx + `{"error": "...", "code": "...", "detail": "..."}`
+  ——`409 account_no_token / account_disabled / token_revoked` 是账号状态问题，
+  `502 proxy_unreachable / upstream_error` 是出口/上游问题，`504 refresh_timeout` 是预算用完，
+  `detail` 保留上游原文（比如 `token_revoked`）。批量刷新在提交时就校验代理池和可刷账号，
+  没有目标直接 400 `no_target`，不再建一个 0 目标的任务；运行期失败按号记在任务日志里；
+- **access_token 自动续期**：at 只有 10 天有效期，`session cookie` 有 3 个月。刷新前先本地读
+  JWT 的 `exp`，过期就直接用该号的 cookie 打 `POST https://chatgpt.com/api/auth/session`
+  换新 at（省掉一次 401 往返）；刷新途中拿到 401/403/404 也会再换一次并重试。续期成功的 at
+  立刻写回 `accounts.access_token`，下次直接用。续期后仍 401 说明该号的 OAuth token 已被
+  服务端 **revoked**（`token_revoked`），只能拿密码 + TOTP 走 `relogin` 重新登录；
+  任务日志和完成提示都会显示「续期 N 个 at」；
+- **一键刷新是后台任务**（`POST /api/accounts/refresh` 立刻返回 202 + 任务 id）：
+  并发 8 个号、每号单独提交，进度用 `GET /api/accounts/refresh/status?id=` 轮询，
+  按钮实时显示 `停止（12/889）`，点击即调 `POST /api/accounts/refresh/stop`；
+  刷新中重复提交会 409，已标记失效或没有 token 的号自动跳过；页面刷新后会自动接回
+  还在跑的任务。**不要再用同步循环**：几千个号串行跑会长时间占住写锁，
+  别的请求 15s 后全部 `database is locked`；
+- **代理池**在页面上增删/启停，落 SQLite `proxy_pool` 表；注册任务自动读取表里启用的代理；
+  「覆盖代理池」直接用文本框内容覆盖，「从 proxy.txt 覆盖」读取挂载文件；
+  文件里没有有效代理时不会清空现有代理池；
 - 邮箱池会自动和账号池对账，标出"已注册 #id"与 2FA 状态；
-- 10 秒自动刷新，三张表都支持搜索过滤。
+- 数据来源：`data/sentinel-rs.db`（账号 + 代理池）、`mail.txt`（邮箱池）、`proxy.txt`（代理池种子）；
+  可用 `SENTINEL_DB_PATH` / `MAIL_FILE` / `PROXY_FILE` / `SENTINEL_BIN` 覆盖路径；
+- 前端只拿到脱敏后的 token / TOTP / 代理账号，明文不出后端；页面 15 秒自动刷新。
+
+## 导入已有账号
+
+`accounts` 表里**只有 `email` 是必填**（`NOT NULL UNIQUE`），其余列都有默认值。
+按功能分三组：
+
+| 分组 | 列 | 说明 |
+| --- | --- | --- |
+| 导入必须 | `email` | 唯一键，重复按 upsert 处理 |
+| 想让号「能用」 | `access_token` | 套餐刷新、2FA 补绑都靠它；没有它这个号只能看不能操作 |
+| 可选 | `totp_secret` | base32（可不带 `=` 填充）；有它才能取码 / 补绑 2FA |
+| 可选 | `password` | `sentinel-rs 2fa` 遇到 `recent_auth_required` 时要重新登录 |
+| 可选 | `cookies` | 仅留档，控制台不消费 |
+| 可选 | `status` | `registered` / `registered_no_token` / `pending_otp` / `pending`；不给则按有无 token 自动判 |
+| 可选 | `created_at` / `updated_at` | unix 秒；不给填当前时间 |
+| 控制台自动补 | `plan_type` / `plan_display` / `is_trial` / `trial_state` / `eligible_new_user` / `has_discount` / `discount_summary` / `discounts_json` / `plan_updated_at` | 由「刷新套餐」写入，**不要手工填**，`discounts_json` 写坏了 `/api/summary` 会直接 500 |
+| 控制台私有 | `id` / `disabled` | `id` 自增；`disabled=1` 表示标记失效（刷新会跳过） |
+
+用 `tools/import_accounts.py` 导入（CSV / TSV / JSONL 都行，默认只预演）：
+
+```powershell
+python tools/import_accounts.py my-accounts.csv            # 预演：报新增/更新多少条
+python tools/import_accounts.py my-accounts.csv --apply    # 落库
+python tools/import_accounts.py accounts.jsonl --db data/sentinel-rs.db --apply
+```
+
+CSV 表头（顺序随意，多余列忽略，`mail` / `token` / `totp` / `2fa` 等别名都认）：
+
+```csv
+email,access_token,totp_secret,password,cookies
+a@b.com,eyJhbGciOiJIUzI1NiJ9....,JBSWY3DPEHPK3PXP,hunter2,
+```
+
+没有表头的文件用 `--cols` 按位置指定（`email----xxx` 这种 `----` 分隔的先换成逗号/制表符）：
+
+```powershell
+python tools/import_accounts.py dump.tsv --cols "email,password,token" --apply
+```
+
+- 空值不会覆盖库里已有的值：导入表少一列不会把 token / 2FA 擦掉；`created_at` 只在新增时写；
+- 邮箱非法、TOTP 不是 base32 的行会带行号跳过，不会中断整批；
+- 文件内重复邮箱只留最后一条；整个导入一个事务，失败回滚；
+- 导入完点一次「刷新套餐」补 `plan_*` / 优惠，缺 2FA 的号用 `sentinel-rs 2fa` 补绑。
+
+## 套餐刷新的流量开销
+
+本地起一个计数中继（`客户端 → 127.0.0.1 计数端口 → 代理 → chatgpt.com`）量原始 TLS 字节，
+8 个号实测（含 2 个带优惠的）：
+
+| 环节 | 上行 | 下行 |
+| --- | --- | --- |
+| 建连接（CONNECT + TLS 握手 + 证书链） | ≈ 1.8 KB | ≈ 4.8 KB |
+| 请求（`Authorization: Bearer <token>` 占 2 KB） | ≈ 2.3 KB | — |
+| 响应（响应头 + gzip 体 1.8~2 KB） | — | ≈ 4.1~4.6 KB |
+| **合计** | **≈ 4.1 KB** | **≈ 9.3 KB** |
+
+**一个号一次查询 ≈ 13.6 KB**（889 个号全量 ≈ 11 MB，实测 9.5 分钟跑完）。
+
+- 控制台按 `cost_bytes = 请求 + 响应 + 6600`（建连接固定成本）记，与实测误差 ±5%，
+  刷新结束的提示里会显示总流量（`GET /api/accounts/refresh/status` 的 `bytes` 字段）；
+- `body_bytes` 只是 gzip 响应体（约 2 KB），**不是真实流量**，别拿它当计费依据；
+- 每次查询都新建连接，握手占了将近一半（6.6 / 13.6 KB）。同一个号反复刷、或者要给上千个号
+  补数据时，复用隧道（keep-alive）能把单号开销压到 ≈ 7 KB；
+- 代理解析失败/超时也会吃流量：失败一般停在 CONNECT 阶段（几百字节），
+  但如果卡在 TLS 之后，一次就是小半次完整请求。
 
 ## 已注册账号补绑 2FA
 
@@ -245,6 +356,12 @@ $env:SENTINEL_PROXY_POOL_FILE="D:\path\to\proxy.txt"   # 每行一条
 
 支持三种行格式：`host:port`、`host:port:user:pass`、`scheme://[user:pass@]host:port`。
 第 i 个账号用第 i 条代理（条数不够按取模轮转）；不配代理池则用 `SENTINEL_PROXY`。
+
+> **`host:port:user:pass` 默认按 SOCKS5（`socks5h://`，代理侧解析域名）解释。**
+> 这类池子导出（例如 `us.rrp.bestgo.work:10000:USER-zone-...-session-xxx:pw`）绝大多数是
+> SOCKS5 + RFC1929 用户名密码认证。早期版本这里硬拼成 `http://`，等于拿 HTTP CONNECT
+> 去敲 SOCKS5 端口——对方在等二进制握手，永远不回包，warmup 会 12 次全超时（约 368s）。
+> 如果某家确实是 HTTP 代理，写成 `http://user:pass@host:port` 显式声明即可。
 
 ### 环境变量
 
@@ -377,6 +494,7 @@ mock 会打印每次 `新建邮箱`，客户端日志里能看到 `[email] 已�
 
 ```powershell
 .\build.ps1 -Test                       # cargo test --release
+python -m unittest discover -s tests -p "test_web_refresh.py" -v   # 控制台刷新接口的失败语义
 ```
 
 覆盖：OTP 提取与卡片解析、TOTP 已知向量、SQLite upsert、配置解析、请求构造、dry-run 计划完整性、

@@ -39,9 +39,10 @@ fn run() -> Result<()> {
         "mint" => cmd_mint(rest),
         "register" => cmd_register(rest),
         "2fa" => cmd_enable_2fa(rest),
+        "repair" => cmd_repair(rest),
         other => {
             print_help();
-            bail!("未知子命令: {other:?}（可选：mint / register / 2fa / help）")
+            bail!("未知子命令: {other:?}（可选：mint / register / 2fa / repair / help）")
         }
     }
 }
@@ -60,8 +61,7 @@ fn cmd_enable_2fa(argv: &[String]) -> Result<()> {
             }
             "--proxy" => {
                 let raw = iter.next().context("--proxy 需要一个地址")?.to_string();
-                flow::http::normalize_proxy_url(&raw)?;
-                cfg.proxy = Some(raw);
+                cfg.proxy = Some(flow::http::normalize_proxy_arg(&raw)?);
             }
             "--email" => {
                 only = Some(iter.next().context("--email 需要一个地址")?.to_string());
@@ -109,6 +109,66 @@ fn cmd_enable_2fa(argv: &[String]) -> Result<()> {
         );
     }
     println!("\n== 汇总 ==  成功 {done} / 共 {} 个", outcomes.len());
+    Ok(())
+}
+
+// ─────────────────────────── repair（未完成账号补账）───────────────────────────
+
+fn cmd_repair(argv: &[String]) -> Result<()> {
+    let mut cfg = RegisterConfig::from_env()?;
+    let mut email: Option<String> = None;
+
+    let mut iter = argv.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--db" => {
+                cfg.db_path = std::path::PathBuf::from(iter.next().context("--db 需要一个路径")?);
+            }
+            "--proxy" => {
+                let raw = iter.next().context("--proxy 需要一个地址")?.to_string();
+                cfg.proxy = Some(flow::http::normalize_proxy_arg(&raw)?);
+                cfg.proxy_pool.clear();
+            }
+            "--email" => {
+                email = Some(iter.next().context("--email 需要一个地址")?.to_string());
+            }
+            "-h" | "--help" => {
+                print_help();
+                return Ok(());
+            }
+            other => bail!("repair 未识别的参数: {other:?}"),
+        }
+    }
+
+    let email = email.context("repair 需要 --email")?;
+    init_tracing();
+
+    println!("== 未完成账号修复 ==");
+    println!("  数据库    : {}", cfg.db_path.display());
+    println!("  账号      : {email}");
+    println!(
+        "  代理      : {}",
+        if cfg.proxy_pool.is_empty() {
+            cfg.proxy.clone().unwrap_or_else(|| "<直连>".to_string())
+        } else {
+            format!("代理池 {} 个", cfg.proxy_pool.len())
+        }
+    );
+    println!("  取码文件  : {}", cfg.mail_entries.len());
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("创建 tokio runtime 失败")?;
+    let outcome = runtime
+        .block_on(flow::repair_incomplete_account(&cfg, &email))
+        .context("未完成账号修复失败")?;
+    println!(
+        "  {}  {}  {}",
+        outcome.email,
+        outcome.status,
+        outcome.secret.as_deref().unwrap_or("-")
+    );
     Ok(())
 }
 
@@ -353,8 +413,7 @@ fn cmd_register(argv: &[String]) -> Result<()> {
             }
             "--proxy" => {
                 let raw = iter.next().context("--proxy 需要一个地址")?.to_string();
-                flow::http::normalize_proxy_url(&raw)?;
-                cfg.proxy = Some(raw);
+                cfg.proxy = Some(flow::http::normalize_proxy_arg(&raw)?);
             }
             "--2fa" => cfg.enable_2fa = true,
             "--no-2fa" => cfg.enable_2fa = false,
@@ -575,6 +634,7 @@ fn print_help() {
   mint        解码 challenge，生成 sentinel token（可选同时生成 SO token）
   register    跑注册流程；默认 dry-run，只打印计划（含真实 sentinel 步骤），不联网
   2fa         给库里已注册的账号补绑 TOTP（只需 access_token）
+  repair      修复一个未完成账号（pending_otp / registered_no_token）并补绑 TOTP
   help        显示本帮助（等价 --help / -h）
 
 全局:
@@ -604,6 +664,11 @@ register 选项:
   --db <PATH>     SQLite 路径（默认 data/sentinel-rs.db）
   --proxy <URL>   代理
   --email <ADDR>  只处理这一个账号（默认处理库里全部已注册账号）
+
+repair 选项:
+  --db <PATH>     SQLite 路径（默认 data/sentinel-rs.db）
+  --proxy <URL>   代理
+  --email <ADDR>  要修复的账号（必填；pending_otp 需要 REG_MAIL_ENTRY_FILE 提供取码地址）
 
 环境变量（.env 亦可）:
   SENTINEL_PROXY / HTTPS_PROXY / ALL_PROXY   代理

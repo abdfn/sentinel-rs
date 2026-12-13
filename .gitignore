@@ -12,3 +12,9 @@ mail.txt
 proxy.txt
 *.local.txt
 .env
+
+# 本地构建 / 运行日志
+/logs
+
+# route-boost 自动留痕：里面带真实邮箱与取码 URL（含 token），不入库
+route-audit.md

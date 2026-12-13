@@ -14,7 +14,7 @@
 //!
 //! ## emulation
 //!
-//! 默认 `wreq_util::Emulation::Chrome149`（wreq-util 0.2.0 里的最高档 Chrome），
+//! 默认 `wreq_util::Emulation::Chrome149`（wreq-util 0.2.1 里的最高档 Chrome），
 //! 可用环境变量 `TURB_WREQ_EMULATION` 覆盖（值形如 `Chrome149` / `Chrome146`，
 //! 大小写 / `_` / `-` 不敏感）。
 //!
@@ -35,6 +35,13 @@ use wreq::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, USER_AGENT}
 use wreq_util::{Emulation, Profile};
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
+
+/// 单次 TCP/TLS/代理握手的连接超时。
+///
+/// 只包到「连上为止」，和 [`DEFAULT_TIMEOUT_SECS`]（整个请求）分开：代理地址打错、
+/// 端口不通这类问题 8 秒内就该报出来，而不是拖满整个 30 秒，日志里也能一眼区分
+/// 「连不上」和「连上了不回」。
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 8;
 
 /// 默认 emulation（wreq-util 0.2.0 提供的最高 Chrome 档）。
 ///
@@ -365,9 +372,20 @@ pub fn normalize_proxy_url(raw: &str) -> Result<String> {
 
 /// 代理池行 → 代理 URL。支持三种写法：
 ///
-/// * `host:port`
-/// * `host:port:user:pass`（代理池导出最常见的格式）
-/// * `scheme://[user:pass@]host:port`
+/// * `host:port` → `socks5h://host:port`
+/// * `host:port:user:pass`（代理池导出最常见的格式）→ `socks5h://user:pass@host:port`
+/// * `scheme://[user:pass@]host:port` → **原样保留**（显式写了 scheme 就听你的）
+///
+/// ## 为什么默认是 `socks5h` 而不是 `http`
+///
+/// 池子里这种 `host:port:user:pass` 绝大多数是 **SOCKS5 代理**（实测
+/// `us.rrp.bestgo.work:10000`：SOCKS5 无认证协商 + RFC1929 用户名密码，握手通过后
+/// TLS/HTTP 一切正常；但只要拿 **HTTP CONNECT** 去打它，对方在等 SOCKS5 二进制
+/// 握手，永远不回包 → 挂满 30s 超时）。早期这里硬拼 `http://`，等于拿错协议打门，
+/// warmup 必然 12 次全超时（3 重试 × 4 轮 ≈ 368 秒白等）。
+///
+/// `h` = **让代理解析域名**（`socks5h`），本机 DNS 被透明代理 fake-ip 劫持时
+/// 也能正确出网；`socks5://` 则会本地解析，容易踩到假 IP。
 pub fn normalize_proxy_line(raw: &str) -> Result<String> {
     let raw = raw.trim().trim_start_matches('\u{feff}');
     if raw.is_empty() {
@@ -378,16 +396,29 @@ pub fn normalize_proxy_line(raw: &str) -> Result<String> {
     }
     let parts: Vec<&str> = raw.split(':').collect();
     match parts.len() {
-        2 => normalize_proxy_url(raw),
+        2 => normalize_proxy_url(&format!("socks5h://{raw}")),
         4 => {
             let (host, port, user, pass) = (parts[0], parts[1], parts[2], parts[3]);
             if host.is_empty() || port.is_empty() {
                 bail!("代理池行缺少 host/port: {raw}");
             }
-            normalize_proxy_url(&format!("http://{user}:{pass}@{host}:{port}"))
+            normalize_proxy_url(&format!("socks5h://{user}:{pass}@{host}:{port}"))
         }
         _ => bail!("代理池行格式不支持（期望 host:port 或 host:port:user:pass）: {raw}"),
     }
+}
+
+/// 命令行 `--proxy` 的解析（与代理池的差异只在裸 `host:port` 的默认 scheme）。
+///
+/// * `host:port:user:pass` → 按代理池格式走，**默认 SOCKS5**（导出格式的通行语义）
+/// * 其它（`scheme://…` 或裸 `host:port`）→ [`normalize_proxy_url`]，
+///   裸 `host:port` 仍按 HTTP 解释（本地 Clash / tinyproxy 这类老用法不破坏）
+pub fn normalize_proxy_arg(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_start_matches('\u{feff}');
+    if !trimmed.contains("://") && trimmed.split(':').count() == 4 {
+        return normalize_proxy_line(trimmed);
+    }
+    normalize_proxy_url(trimmed)
 }
 
 /// 把 `TURB_WREQ_EMULATION` 的字符串映射成 [`Profile`]。
@@ -473,6 +504,7 @@ impl Client {
             .emulation(emulation)
             .cookie_provider(jar.clone())
             .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
+            .connect_timeout(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
             // 手动跟随重定向，注册链需要看 302 的 Location。
             .redirect(wreq::redirect::Policy::none());
 
@@ -514,6 +546,27 @@ impl Client {
             self.sent_bytes.load(std::sync::atomic::Ordering::Relaxed),
             self.recv_bytes.load(std::sync::atomic::Ordering::Relaxed),
         )
+    }
+
+    /// 把落库的 `Cookie` 头种回 cookie jar，用于续跑未完成账号。
+    pub fn seed_cookie_header(&self, raw: &str) {
+        for pair in raw.split(';') {
+            let pair = pair.trim();
+            if pair.is_empty() || !pair.contains('=') {
+                continue;
+            }
+            let cookie = format!("{pair}; Path=/");
+            let Ok(value) = HeaderValue::from_str(&cookie) else {
+                continue;
+            };
+            for base in ["https://auth.openai.com", "https://chatgpt.com"] {
+                if let Ok(uri) = base.parse::<wreq::Uri>() {
+                    let mut values = [value.clone()];
+                    let mut iter = values.iter();
+                    CookieStore::set_cookies(self.jar.as_ref(), &mut iter, &uri);
+                }
+            }
+        }
     }
 
     /// 当前 jar 里对 `url` 的 Cookie 头（落库/调试用）。

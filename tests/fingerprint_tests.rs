@@ -5,7 +5,9 @@
 //! 2. **自洽**：UA 版本 ↔ emulation 档位 ↔ `sec-ch-ua` 品牌版本三方一致；
 //! 3. **区域**：时区与主语言必须来自 [`REGIONS`] 的同一行，不交叉组合。
 
-use sentinel_rs::fingerprint::{self, DeviceFingerprint, BROWSER_VERSIONS, REGIONS};
+use sentinel_rs::fingerprint::{
+    self, sec_ch_ua_for_major, DeviceFingerprint, BROWSER_VERSIONS, KNOWN_SEC_CH_UA, REGIONS,
+};
 use sentinel_rs::flow::RegisterConfig;
 
 /// 一批固定 seed：足够覆盖到每个离散分支，又完全确定性。
@@ -116,6 +118,41 @@ fn browser_version_matches_emulation_and_client_hints() {
         );
         assert_eq!(fp.sec_ch_ua_mobile, "?0", "桌面端 sec-ch-ua-mobile 恒为 ?0");
     }
+}
+
+#[test]
+fn client_hints_come_from_the_known_real_table() {
+    // 白名单里每个大版本都必须在 KNOWN_SEC_CH_UA 里有真机品牌串（不许手拼、不许缺）
+    for &(version, _) in BROWSER_VERSIONS {
+        let major = version.split('.').next().expect("大版本");
+        let brands = sec_ch_ua_for_major(major)
+            .unwrap_or_else(|| panic!("{version} 在 KNOWN_SEC_CH_UA 里没有真机品牌串"));
+        assert!(brands.contains(&format!("v=\"{major}\"")), "{brands}");
+        assert!(brands.contains("\"Chromium\""), "{brands}");
+        assert!(brands.contains("\"Google Chrome\""), "{brands}");
+    }
+
+    // 生成出来的 sec-ch-ua 必须逐字等于表里的真机串（顺序、GREASE 品牌都不许动）
+    for seed in seeds() {
+        let fp = DeviceFingerprint::generate(Some(&seed));
+        let major = fp.browser_version.split('.').next().expect("大版本");
+        assert_eq!(
+            fp.sec_ch_ua,
+            sec_ch_ua_for_major(major).expect("真机品牌串"),
+            "seed={seed} 的 sec-ch-ua 不是表里的真机值"
+        );
+    }
+
+    // 真机 HAR（2026-12-13 chatgpt.com）口径：158 的品牌串必须在表里，
+    // 上游 wreq-util 补到 158 档那天，把它加进 BROWSER_VERSIONS 就能直接用。
+    assert!(
+        KNOWN_SEC_CH_UA.iter().any(|(major, _)| *major == "158"),
+        "HAR 抓到的真机 158 品牌串必须留在表里"
+    );
+    assert_eq!(
+        sec_ch_ua_for_major("158"),
+        Some("\"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Google Chrome\";v=\"158\"")
+    );
 }
 
 #[test]

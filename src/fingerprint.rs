@@ -38,11 +38,64 @@ use crate::token::ProfileOptions;
 /// 可用浏览器版本 + 对应的 wreq emulation 档位。
 ///
 /// 版本必须与 emulation 同档：UA 说 145、TLS 却按 149 握手，这种不一致比写死更难查。
+///
+/// ## 版本口径（**当前固定 145 / 146 / 149，不要顶到 149 单档**）
+///
+/// 这三档是线上跑通过的组合，保持不动。上限仍是 149：上游 `wreq-util` 0.2.1
+/// （以及 3.0.0-rc 那条线）里 Chrome 档位最高只到 `v149`，没有 150+ 的 TLS/HTTP2
+/// 参数可仿。真机口径（2026-12-13 chatgpt.com HAR，见 `tools/har_fingerprint.py`）
+/// 已经是 `Chrome/158.0.0.0`；158 的品牌串我留在 [`KNOWN_SEC_CH_UA`] 里了，
+/// 等上游补档再说，**现在不切**。
 pub const BROWSER_VERSIONS: &[(&str, &str)] = &[
     ("145.0.0.0", "Chrome145"),
     ("146.0.0.0", "Chrome146"),
     ("149.0.0.0", "Chrome149"),
 ];
+
+/// 已知真机的低熵 client hints 品牌串：`(Chrome 大版本, "sec-ch-ua" 完整值)`。
+///
+/// 这张表**不是编的**，两个来源：
+///   * `145` / `146` / `147` / `148` / `149` —— `wreq-util` 0.2.1
+///     `emulate/profile/chrome.rs` 里对应 `vNNN` 档位 `<Platform>::Windows` 那条
+///     `sec_ch_ua` 字面量（逐字抄，GREASE 品牌名/版本/顺序全都跟着真机换过，手写必错）；
+///   * `158` —— 2026-12-13 chatgpt.com 真机 HAR（`tools/har_fingerprint.py` 抽取）。
+///
+/// 各版本之间 GREASE 段是**变**的，所以这里按大版本精确查表；查不到就不发 client
+/// hints（`None`），而不是拿一个别的版本形态硬套。
+pub const KNOWN_SEC_CH_UA: &[(&str, &str)] = &[
+    (
+        "145",
+        "\"Not:A-Brand\";v=\"99\", \"Google Chrome\";v=\"145\", \"Chromium\";v=\"145\"",
+    ),
+    (
+        "146",
+        "\"Chromium\";v=\"146\", \"Not-A.Brand\";v=\"24\", \"Google Chrome\";v=\"146\"",
+    ),
+    (
+        "147",
+        "\"Google Chrome\";v=\"147\", \"Not.A/Brand\";v=\"8\", \"Chromium\";v=\"147\"",
+    ),
+    (
+        "148",
+        "\"Chromium\";v=\"148\", \"Google Chrome\";v=\"148\", \"Not/A)Brand\";v=\"99\"",
+    ),
+    (
+        "149",
+        "\"Google Chrome\";v=\"149\", \"Chromium\";v=\"149\", \"Not)A;Brand\";v=\"24\"",
+    ),
+    (
+        "158",
+        "\"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Google Chrome\";v=\"158\"",
+    ),
+];
+
+/// 按 Chrome 大版本取 `sec-ch-ua` 的真机品牌串；未知版本返回 `None`。
+pub fn sec_ch_ua_for_major(major: &str) -> Option<&'static str> {
+    KNOWN_SEC_CH_UA
+        .iter()
+        .find(|(version, _)| *version == major)
+        .map(|(_, brands)| *brands)
+}
 
 /// 可用国家/地区画像：`(country_code, timezone, primary_language)`。
 ///
@@ -69,7 +122,8 @@ pub const REGIONS: &[(&str, &str, &str)] = &[
 pub struct DeviceFingerprint {
     pub user_agent: String,
     pub accept_language: String,
-    /// 例如 `"Chromium";v="145", "Not?A_Brand";v="24", "Google Chrome";v="145"`
+    /// 例如 `"Not:A-Brand";v="99", "Google Chrome";v="145", "Chromium";v="145"`
+    /// （逐字来自 [`KNOWN_SEC_CH_UA`]，不是手拼的）
     pub sec_ch_ua: String,
     /// `"?0"`（桌面端恒为 0）
     pub sec_ch_ua_mobile: String,
@@ -195,10 +249,9 @@ impl DeviceFingerprint {
         Self {
             user_agent,
             accept_language: languages.clone(),
-            sec_ch_ua: format!(
-                "\"Chromium\";v=\"{major}\", \"Not?A_Brand\";v=\"24\", \
-                 \"Google Chrome\";v=\"{major}\""
-            ),
+            sec_ch_ua: sec_ch_ua_for_major(major)
+                .expect("BROWSER_VERSIONS 的每个大版本都必须在 KNOWN_SEC_CH_UA 里有真机品牌串")
+                .to_string(),
             sec_ch_ua_mobile: "?0".to_string(),
             sec_ch_ua_platform: ch_platform.to_string(),
             platform: nav_platform.to_string(),

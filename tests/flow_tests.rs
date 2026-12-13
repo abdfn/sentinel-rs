@@ -450,15 +450,16 @@ fn config_parses_mailbox_list_and_proxy_pool() {
     assert_eq!(
         cfg.proxy_pool,
         vec![
-            "http://user-1:pass-1@us.proxy.invalid:6666".to_string(),
-            "http://user-2:pass-2@us.proxy.invalid:6667".to_string(),
-        ]
+            "socks5h://user-1:pass-1@us.proxy.invalid:6666".to_string(),
+            "socks5h://user-2:pass-2@us.proxy.invalid:6667".to_string(),
+        ],
+        "代理池行默认按 SOCKS5（远程解析）解释：拿 HTTP 去打 SOCKS5 端口只会挂到超时"
     );
     assert_eq!(cfg.mailbox_for(1).unwrap().email, "c@d.invalid");
     assert_eq!(cfg.mailbox_for(2).unwrap().email, "a@b.invalid", "超出按取模轮转");
     assert_eq!(
         cfg.proxy_for(1).as_deref(),
-        Some("http://user-2:pass-2@us.proxy.invalid:6667")
+        Some("socks5h://user-2:pass-2@us.proxy.invalid:6667")
     );
     cfg.require_live_prerequisites().unwrap();
 }
@@ -664,6 +665,39 @@ fn http_retry_policy_and_proxy_normalization() {
         "socks5://user:pass@10.0.0.1:1080"
     );
     assert!(http::normalize_proxy_url("   ").is_err());
+
+    // 代理池行：`host:port:user:pass` 是 SOCKS5 导出格式，默认 socks5h（远程解析）
+    assert_eq!(
+        http::normalize_proxy_line("us.rrp.invalid:10000:user-sess-1:secret").unwrap(),
+        "socks5h://user-sess-1:secret@us.rrp.invalid:10000"
+    );
+    assert_eq!(
+        http::normalize_proxy_line("us.rrp.invalid:10000").unwrap(),
+        "socks5h://us.rrp.invalid:10000"
+    );
+    // 显式写了 scheme 的，原样保留
+    assert_eq!(
+        http::normalize_proxy_line("http://user:pass@10.0.0.1:3128").unwrap(),
+        "http://user:pass@10.0.0.1:3128"
+    );
+    assert_eq!(
+        http::normalize_proxy_line("socks5://user:pass@10.0.0.1:1080").unwrap(),
+        "socks5://user:pass@10.0.0.1:1080"
+    );
+
+    // 命令行 `--proxy`：四段式按代理池语义（SOCKS5），裸 host:port 仍是 HTTP（本地 Clash 老用法）
+    assert_eq!(
+        http::normalize_proxy_arg("us.rrp.invalid:10000:user-sess-1:secret").unwrap(),
+        "socks5h://user-sess-1:secret@us.rrp.invalid:10000"
+    );
+    assert_eq!(
+        http::normalize_proxy_arg("127.0.0.1:7897").unwrap(),
+        "http://127.0.0.1:7897"
+    );
+    assert_eq!(
+        http::normalize_proxy_arg("socks5h://127.0.0.1:1080").unwrap(),
+        "socks5h://127.0.0.1:1080"
+    );
 }
 
 #[test]
